@@ -27,13 +27,12 @@
     "postversion": "git push origin main && git push origin --tags"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.6.1",
-    "axios": "^1.7.9",
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "axios": "^1.22.0",
     "dotenv": "^16.4.7",
-    "express": "^5.0.1",
-    "js-yaml": "^4.1.0",
-    "zod": "^3.23.8",
-    "zod-to-json-schema": "^3.24.1"
+    "express": "^5.2.1",
+    "js-yaml": "^4.3.2",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@types/express": "^5.0.0",

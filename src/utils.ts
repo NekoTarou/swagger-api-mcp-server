@@ -9,6 +9,26 @@ import type {
 // $ref Resolution
 // ============================================================
 
+// Limit both parsed JSON and YAML alias expansion before serialization.
+export function checkJsonLimits(value: unknown): void {
+  let remaining = 200_000;
+  let characters = 4 * 1024 * 1024;
+  function visit(item: unknown, depth: number): void {
+    if (--remaining < 0 || depth > 64 || characters < 0) {
+      throw new Error("JSON structure exceeds size or depth limits.");
+    }
+    if (typeof item === "string") characters -= item.length;
+    if (item && typeof item === "object") {
+      for (const [key, child] of Object.entries(item)) {
+        characters -= key.length;
+        visit(child, depth + 1);
+      }
+    }
+    if (characters < 0) throw new Error("JSON structure exceeds size limits.");
+  }
+  visit(value, 0);
+}
+
 /**
  * Resolve a JSON $ref pointer (e.g. "#/components/schemas/User") against a spec.
  */
@@ -20,7 +40,7 @@ export function resolveRef(spec: Record<string, unknown>, ref: string): unknown 
     .map((p) => decodeURIComponent(p.replace(/~1/g, "/").replace(/~0/g, "~")));
   let current: unknown = spec;
   for (const part of parts) {
-    if (current === null || current === undefined || typeof current !== "object") {
+    if (!current || typeof current !== "object" || !Object.hasOwn(current, part)) {
       return undefined;
     }
     current = (current as Record<string, unknown>)[part];
@@ -32,39 +52,44 @@ export function resolveRef(spec: Record<string, unknown>, ref: string): unknown 
  * Deep-resolve all $ref pointers in an object.
  * Tracks visited refs to avoid infinite loops from circular references.
  */
-export function deepResolve(
-  spec: Record<string, unknown>,
-  obj: unknown,
-  visited: Set<string> = new Set(),
-  depth: number = 0
-): unknown {
-  if (depth > 20) return obj; // safety limit
-  if (obj === null || obj === undefined) return obj;
-  if (typeof obj !== "object") return obj;
+export function createResolveBudget() {
+  return { remaining: 10_000, characters: 1_000_000 };
+}
 
-  if (Array.isArray(obj)) {
-    return obj.map((item) => deepResolve(spec, item, visited, depth + 1));
-  }
+type ResolveBudget = ReturnType<typeof createResolveBudget>;
 
-  const record = obj as Record<string, unknown>;
-  if (typeof record["$ref"] === "string") {
-    const ref = record["$ref"];
-    if (visited.has(ref)) {
-      return { $circular_ref: ref };
+export function deepResolve(spec: Record<string, unknown>, obj: unknown, budget = createResolveBudget()): unknown {
+  function resolve(value: unknown, visited: Set<string>, depth: number): unknown {
+    if (--budget.remaining < 0 || (typeof value === "string" && (budget.characters -= value.length) < 0)) {
+      throw new Error("Resolved definition exceeds the expansion limit.");
     }
-    visited.add(ref);
-    const resolved = resolveRef(spec, ref);
-    if (resolved !== undefined) {
-      return deepResolve(spec, resolved, new Set(visited), depth + 1);
-    }
-    return record;
-  }
+    if (value === null || typeof value !== "object") return value;
+    if (depth > 20) return { $truncated: true };
 
-  const result: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(record)) {
-    result[key] = deepResolve(spec, value, new Set(visited), depth + 1);
+    if (Array.isArray(value)) {
+      return value.map((item) => resolve(item, visited, depth + 1));
+    }
+
+    const record = value as Record<string, unknown>;
+    if (typeof record["$ref"] === "string") {
+      const ref = record["$ref"];
+      budget.characters -= ref.length;
+      if (budget.characters < 0) throw new Error("Resolved definition exceeds the expansion limit.");
+      if (visited.has(ref)) return { $circular_ref: ref };
+      const referenced = resolveRef(spec, ref);
+      if (referenced === undefined) return { $ref: ref };
+      const branch = new Set(visited);
+      branch.add(ref);
+      return resolve(referenced, branch, depth + 1);
+    }
+
+    return Object.fromEntries(Object.entries(record).map(([key, child]) => {
+      budget.characters -= key.length;
+      if (budget.characters < 0) throw new Error("Resolved definition exceeds the expansion limit.");
+      return [key, resolve(child, visited, depth + 1)];
+    }));
   }
-  return result;
+  return resolve(obj, new Set(), 0);
 }
 
 /**
@@ -175,7 +200,8 @@ export function extractOperations(
 export function extractParameters(
   spec: Record<string, unknown>,
   path: string,
-  operation: Record<string, unknown>
+  operation: Record<string, unknown>,
+  budget: ResolveBudget = createResolveBudget()
 ): ParameterInfo[] {
   const pathItem = getPaths(spec)[path] as Record<string, unknown> | undefined;
   const pathParams = (pathItem?.["parameters"] as unknown[]) ?? [];
@@ -185,7 +211,7 @@ export function extractParameters(
   const merged = new Map<string, ParameterInfo>();
 
   for (const raw of [...pathParams, ...opParams]) {
-    const param = deepResolve(spec, raw) as Record<string, unknown>;
+    const param = deepResolve(spec, raw, budget) as Record<string, unknown>;
     if (!param || typeof param !== "object") continue;
 
     const name = param["name"] as string;
@@ -193,7 +219,7 @@ export function extractParameters(
     if (!name || !location) continue;
 
     const schema = param["schema"]
-      ? (deepResolve(spec, param["schema"]) as SchemaObject)
+      ? (deepResolve(spec, param["schema"], budget) as SchemaObject)
       : extractSwagger2ParamSchema(param);
 
     merged.set(`${location}:${name}`, {
@@ -230,7 +256,8 @@ function extractSwagger2ParamSchema(
  */
 export function extractRequestBody(
   spec: Record<string, unknown>,
-  operation: Record<string, unknown>
+  operation: Record<string, unknown>,
+  budget: ResolveBudget = createResolveBudget()
 ): { description?: string; required?: boolean; content: Record<string, { schema?: SchemaObject }> } | undefined {
   const version = getSpecVersion(spec);
 
@@ -238,9 +265,9 @@ export function extractRequestBody(
     // In Swagger 2.0, body params are defined in parameters with in: "body"
     const params = (operation["parameters"] as unknown[]) ?? [];
     for (const raw of params) {
-      const param = deepResolve(spec, raw) as Record<string, unknown>;
+      const param = deepResolve(spec, raw, budget) as Record<string, unknown>;
       if (param?.["in"] === "body") {
-        const schema = deepResolve(spec, param["schema"]) as SchemaObject | undefined;
+        const schema = deepResolve(spec, param["schema"], budget) as SchemaObject | undefined;
         const consumes = (operation["consumes"] as string[]) ??
           (spec["consumes"] as string[]) ?? ["application/json"];
         const content: Record<string, { schema?: SchemaObject }> = {};
@@ -256,7 +283,7 @@ export function extractRequestBody(
     }
     // Check for formData parameters
     const formParams = params
-      .map((raw) => deepResolve(spec, raw) as Record<string, unknown>)
+      .map((raw) => deepResolve(spec, raw, budget) as Record<string, unknown>)
       .filter((p) => p?.["in"] === "formData");
     if (formParams.length > 0) {
       const properties: Record<string, SchemaObject> = {};
@@ -281,7 +308,7 @@ export function extractRequestBody(
 
   // OpenAPI 3.x
   const requestBody = operation["requestBody"]
-    ? (deepResolve(spec, operation["requestBody"]) as Record<string, unknown>)
+    ? (deepResolve(spec, operation["requestBody"], budget) as Record<string, unknown>)
     : undefined;
   if (!requestBody) return undefined;
 
@@ -292,7 +319,7 @@ export function extractRequestBody(
   for (const [mediaType, mediaObj] of Object.entries(content)) {
     resolvedContent[mediaType] = {
       schema: mediaObj["schema"]
-        ? (deepResolve(spec, mediaObj["schema"]) as SchemaObject)
+        ? (deepResolve(spec, mediaObj["schema"], budget) as SchemaObject)
         : undefined,
     };
   }
@@ -309,14 +336,15 @@ export function extractRequestBody(
  */
 export function extractResponses(
   spec: Record<string, unknown>,
-  operation: Record<string, unknown>
+  operation: Record<string, unknown>,
+  budget: ResolveBudget = createResolveBudget()
 ): ResponseInfo[] {
   const responses = operation["responses"] as Record<string, unknown> | undefined;
   if (!responses) return [];
 
   const result: ResponseInfo[] = [];
   for (const [statusCode, rawResp] of Object.entries(responses)) {
-    const resp = deepResolve(spec, rawResp) as Record<string, unknown>;
+    const resp = deepResolve(spec, rawResp, budget) as Record<string, unknown>;
     if (!resp || typeof resp !== "object") continue;
 
     const version = getSpecVersion(spec);
@@ -325,7 +353,7 @@ export function extractResponses(
     if (version === "2.0") {
       // Swagger 2.0: schema is directly on the response
       const schema = resp["schema"]
-        ? (deepResolve(spec, resp["schema"]) as SchemaObject)
+        ? (deepResolve(spec, resp["schema"], budget) as SchemaObject)
         : undefined;
       if (schema) {
         const produces = (spec["produces"] as string[]) ?? ["application/json"];
@@ -342,7 +370,7 @@ export function extractResponses(
         for (const [mediaType, mediaObj] of Object.entries(rawContent)) {
           content[mediaType] = {
             schema: mediaObj["schema"]
-              ? (deepResolve(spec, mediaObj["schema"]) as SchemaObject)
+              ? (deepResolve(spec, mediaObj["schema"], budget) as SchemaObject)
               : undefined,
           };
         }

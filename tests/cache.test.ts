@@ -182,29 +182,29 @@ describe("getCacheDir", () => {
 
 describe("endpointCacheFileName", () => {
   it("converts GET /users to GET__users.json", () => {
-    expect(endpointCacheFileName("GET", "/users")).toBe("GET__users.json");
+    expect(endpointCacheFileName("GET", "/users")).toMatch(/^GET__users__[a-f0-9]{64}\.json$/);
   });
 
   it("converts GET /users/{id} to GET__users__id.json", () => {
-    expect(endpointCacheFileName("GET", "/users/{id}")).toBe("GET__users__id.json");
+    expect(endpointCacheFileName("GET", "/users/{id}")).toMatch(/^GET__users__id__[a-f0-9]{64}\.json$/);
   });
 
   it("converts POST /users/{id}/orders to POST__users__id__orders.json", () => {
-    expect(endpointCacheFileName("POST", "/users/{id}/orders")).toBe("POST__users__id__orders.json");
+    expect(endpointCacheFileName("POST", "/users/{id}/orders")).toMatch(/^POST__users__id__orders__[a-f0-9]{64}\.json$/);
   });
 
   it("uppercases method", () => {
-    expect(endpointCacheFileName("get", "/pets")).toBe("GET__pets.json");
+    expect(endpointCacheFileName("get", "/pets")).toMatch(/^GET__pets__[a-f0-9]{64}\.json$/);
   });
 });
 
 describe("schemaCacheFileName", () => {
   it("converts simple name", () => {
-    expect(schemaCacheFileName("User")).toBe("User.json");
+    expect(schemaCacheFileName("User")).toMatch(/^schema_User__[a-f0-9]{64}\.json$/);
   });
 
   it("sanitizes special characters", () => {
-    expect(schemaCacheFileName("My Schema/V2")).toBe("My_Schema_V2.json");
+    expect(schemaCacheFileName("My Schema/V2")).toMatch(/^schema_My_Schema_V2__[a-f0-9]{64}\.json$/);
   });
 });
 
@@ -214,16 +214,16 @@ describe("schemaCacheFileName", () => {
 
 describe("generateCache (Swagger 2.0)", () => {
   it("creates cache directory structure", async () => {
-    await generateCache(swagger2Spec, "https://example.com/swagger.json");
+    const { cacheDir } = await generateCache(swagger2Spec, "https://example.com/swagger.json");
 
     expect(fs.existsSync(testCacheDir)).toBe(true);
     expect(fs.existsSync(path.join(testCacheDir, "meta.json"))).toBe(true);
-    expect(fs.existsSync(path.join(testCacheDir, "info.json"))).toBe(true);
-    expect(fs.existsSync(path.join(testCacheDir, "tags.json"))).toBe(true);
-    expect(fs.existsSync(path.join(testCacheDir, "paths-index.json"))).toBe(true);
-    expect(fs.existsSync(path.join(testCacheDir, "schemas-index.json"))).toBe(true);
-    expect(fs.existsSync(path.join(testCacheDir, "endpoints"))).toBe(true);
-    expect(fs.existsSync(path.join(testCacheDir, "schemas"))).toBe(true);
+    expect(fs.existsSync(path.join(cacheDir, "info.json"))).toBe(true);
+    expect(fs.existsSync(path.join(cacheDir, "tags.json"))).toBe(true);
+    expect(fs.existsSync(path.join(cacheDir, "paths-index.json"))).toBe(true);
+    expect(fs.existsSync(path.join(cacheDir, "schemas-index.json"))).toBe(true);
+    expect(fs.existsSync(path.join(cacheDir, "endpoints"))).toBe(true);
+    expect(fs.existsSync(path.join(cacheDir, "schemas"))).toBe(true);
   });
 
   it("returns correct CacheMeta", async () => {
@@ -237,7 +237,7 @@ describe("generateCache (Swagger 2.0)", () => {
     expect(meta.schemaCount).toBe(2);
     expect(meta.tagCount).toBe(1);
     expect(meta.cachedAt).toBeTruthy();
-    expect(meta.cacheDir).toBe(path.resolve(testCacheDir));
+    expect(path.dirname(meta.cacheDir)).toBe(path.join(testCacheDir, "snapshots"));
   });
 
   it("writes correct meta.json", async () => {
@@ -283,7 +283,7 @@ describe("generateCache (Swagger 2.0)", () => {
     expect(getUsers!.summary).toBe("List users");
     expect(getUsers!.operationId).toBe("listUsers");
     expect(getUsers!.tags).toEqual(["users"]);
-    expect(getUsers!.cacheFile).toBe("endpoints/GET__users.json");
+    expect(getUsers!.cacheFile).toBe("endpoints/" + endpointCacheFileName("GET", "/users"));
 
     const postUsers = index.find((e) => e.method === "POST" && e.path === "/users");
     expect(postUsers).toBeDefined();
@@ -300,13 +300,13 @@ describe("generateCache (Swagger 2.0)", () => {
     expect(userSchema).toBeDefined();
     expect(userSchema!.type).toBe("object");
     expect(userSchema!.propertyCount).toBe(3);
-    expect(userSchema!.cacheFile).toBe("schemas/User.json");
+    expect(userSchema!.cacheFile).toBe("schemas/" + schemaCacheFileName("User"));
   });
 
   it("writes individual endpoint files", async () => {
     await generateCache(swagger2Spec, "https://example.com/swagger.json");
 
-    const filePath = path.join(testCacheDir, "endpoints", "GET__users.json");
+    const filePath = getCacheFilePath("endpoints/" + endpointCacheFileName("GET", "/users"));
     expect(fs.existsSync(filePath)).toBe(true);
 
     const detail = JSON.parse(fs.readFileSync(filePath, "utf-8")) as CacheEndpointDetail;
@@ -320,7 +320,7 @@ describe("generateCache (Swagger 2.0)", () => {
   it("writes individual schema files with resolved $refs", async () => {
     await generateCache(swagger2Spec, "https://example.com/swagger.json");
 
-    const filePath = path.join(testCacheDir, "schemas", "User.json");
+    const filePath = getCacheFilePath("schemas/" + schemaCacheFileName("User"));
     expect(fs.existsSync(filePath)).toBe(true);
 
     const schema = JSON.parse(fs.readFileSync(filePath, "utf-8")) as Record<string, unknown>;
@@ -357,7 +357,7 @@ describe("generateCache (OpenAPI 3.x)", () => {
   it("resolves $ref in endpoint responses", async () => {
     await generateCache(openapi3Spec, "https://example.com/openapi.json");
 
-    const filePath = path.join(testCacheDir, "endpoints", "GET__pets.json");
+    const filePath = getCacheFilePath("endpoints/" + endpointCacheFileName("GET", "/pets"));
     const detail = JSON.parse(fs.readFileSync(filePath, "utf-8")) as CacheEndpointDetail;
 
     expect(detail.responses).toHaveLength(1);
@@ -466,4 +466,60 @@ describe("cache overwrite", () => {
     expect(meta2.endpointCount).toBe(1);
     expect(meta2.specUrl).toBe("https://example.com/openapi.json");
   });
+});
+
+describe("cache snapshots", () => {
+  const url = "https://example.com/swagger.json";
+
+  it("keeps each generation readable when the same URL changes", async () => {
+    const first = await generateCache(swagger2Spec, url);
+    const second = await generateCache(openapi3Spec, url);
+    expect(second.cacheDir).not.toBe(first.cacheDir);
+    expect(readCacheJSON<CacheInfo>("info.json", first.cacheDir).title).toBe("Cache Test API");
+    expect(readCacheJSON<CacheInfo>("info.json").title).toBe("Cache Test API v3");
+  });
+
+  it("reuses an unchanged generation", async () => {
+    const first = await generateCache(swagger2Spec, url);
+    const second = await generateCache(swagger2Spec, url);
+    expect(second.cacheDir).toBe(first.cacheDir);
+  });
+
+  it("retains the published generation when a new document cannot be indexed", async () => {
+    const first = await generateCache(swagger2Spec, url);
+    await expect(generateCache({ ...openapi3Spec, tags: 42 }, url)).rejects.toThrow();
+    expect(getCacheMeta()).toEqual(first);
+    expect(readCacheJSON<CacheInfo>("info.json").title).toBe(first.specTitle);
+  });
+
+  it("gives distinct files to distinct endpoint and schema identifiers", () => {
+    expect(endpointCacheFileName("get", "/users/{id}")).not.toBe(endpointCacheFileName("GET", "/users/id"));
+    expect(schemaCacheFileName("User/Id")).not.toBe(schemaCacheFileName("User_Id"));
+    expect(Buffer.byteLength(schemaCacheFileName("a".repeat(400)))).toBeLessThan(255);
+  });
+});
+
+it("can still read the legacy flat cache layout", () => {
+  fs.mkdirSync(testCacheDir);
+  fs.writeFileSync(path.join(testCacheDir, "meta.json"), JSON.stringify({ specTitle: "Legacy", cacheDir: "/old/location" }));
+  fs.writeFileSync(path.join(testCacheDir, "info.json"), JSON.stringify({ title: "Legacy" }));
+  expect(getCacheMeta()?.cacheDir).toBe(testCacheDir);
+  expect(readCacheJSON<CacheInfo>("info.json").title).toBe("Legacy");
+});
+
+it("enforces one resolution budget across the details of an endpoint", async () => {
+  const properties = Object.fromEntries(
+    Array.from({ length: 500 }, (_, i) => ["p" + i, { type: "string" }]),
+  );
+  const spec = {
+    ...openapi3Spec,
+    components: { schemas: { Example: { type: "object", properties } } },
+    paths: {
+      "/example": { get: { responses: Object.fromEntries(Array.from({ length: 15 }, (_, i) => [
+        String(200 + i), { content: { "application/json": { schema: { $ref: "#/components/schemas/Example" } } } },
+      ])) } },
+    },
+  };
+  await expect(generateCache(spec, "https://example.com/openapi.json")).rejects.toThrow("expansion limit");
+  expect(cacheExists()).toBe(false);
 });

@@ -1,5 +1,7 @@
+import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { safeUrlLabel } from "./policy.js";
 
 import type {
   CacheMeta,
@@ -21,6 +23,8 @@ import {
   extractRequestBody,
   extractResponses,
   deepResolve,
+  checkJsonLimits,
+  createResolveBudget,
 } from "./utils.js";
 
 // ============================================================
@@ -28,11 +32,11 @@ import {
 // ============================================================
 
 export function getCacheDir(): string {
-  return path.resolve(process.env.CACHE_DIR ?? ".swagger-cache");
+  return path.resolve(process.env.CACHE_DIR || ".swagger-cache");
 }
 
 /**
- * Convert "GET /users/{id}" to "GET__users__{id}.json"
+ * Include the original operation key in the hash before filesystem sanitization.
  */
 export function endpointCacheFileName(method: string, apiPath: string): string {
   const safe = apiPath
@@ -40,7 +44,8 @@ export function endpointCacheFileName(method: string, apiPath: string): string {
     .replace(/\//g, "__")
     .replace(/[{}]/g, "")
     .replace(/[^a-zA-Z0-9_\-\.]/g, "_");
-  return `${method.toUpperCase()}__${safe}.json`;
+  const verb = method.toUpperCase();
+  return `${verb.replace(/[^A-Z]/g, "_").slice(0, 16)}__${safe.slice(0, 100)}__${digest(verb + " " + apiPath)}.json`;
 }
 
 /**
@@ -48,7 +53,7 @@ export function endpointCacheFileName(method: string, apiPath: string): string {
  */
 export function schemaCacheFileName(name: string): string {
   const safe = name.replace(/[^a-zA-Z0-9_\-\.]/g, "_");
-  return `${safe}.json`;
+  return `schema_${safe.slice(0, 100)}__${digest(name)}.json`;
 }
 
 // ============================================================
@@ -57,9 +62,72 @@ export function schemaCacheFileName(name: string): string {
 
 export async function generateCache(
   spec: Record<string, unknown>,
-  url: string
+  url: string,
+  root = getCacheDir()
 ): Promise<CacheMeta> {
-  const cacheDir = getCacheDir();
+  root = path.resolve(root);
+  checkJsonLimits(spec);
+  const contentHash = digest(JSON.stringify(spec));
+  const generation = digest(JSON.stringify([1, url, contentHash]));
+  const cacheDir = path.join(root, "snapshots", generation);
+  let meta = readMeta(path.join(cacheDir, "meta.json"));
+  if (!meta) {
+    fs.mkdirSync(path.dirname(cacheDir), { recursive: true, mode: 0o700 });
+    const staging = fs.mkdtempSync(path.join(path.dirname(cacheDir), ".build-"));
+    try {
+      meta = buildCache(spec, url, contentHash, staging, cacheDir);
+      try {
+        fs.renameSync(staging, cacheDir);
+      } catch (error) {
+        // A concurrent writer may have published the same immutable generation.
+        const existing = readMeta(path.join(cacheDir, "meta.json"));
+        if (!existing || existing.contentHash !== contentHash) throw error;
+        meta = existing;
+      }
+    } finally {
+      fs.rmSync(staging, { recursive: true, force: true });
+    }
+  }
+  const pointer = path.join(root, ".meta-" + randomUUID());
+  try {
+    writeJSON(pointer, { ...meta, cacheDir: path.relative(root, meta.cacheDir) });
+    fs.renameSync(pointer, path.join(root, "meta.json"));
+  } finally {
+    fs.rmSync(pointer, { force: true });
+  }
+  return meta;
+}
+
+function digest(value: string): string {
+  return createHash("sha256").update(value).digest("hex");
+}
+
+function buildCache(
+  spec: Record<string, unknown>,
+  url: string,
+  contentHash: string,
+  cacheDir: string,
+  publishedDir: string
+): CacheMeta {
+  let totalBytes = 0;
+  const remainingExpansion = { remaining: 500_000, characters: 32 * 1024 * 1024 };
+
+  function accountExpansion(used: ReturnType<typeof createResolveBudget>): void {
+    const initial = createResolveBudget();
+    remainingExpansion.remaining -= initial.remaining - used.remaining;
+    remainingExpansion.characters -= initial.characters - used.characters;
+    if (remainingExpansion.remaining < 0 || remainingExpansion.characters < 0) {
+      throw new Error("Spec exceeds the total reference expansion limit.");
+    }
+  }
+
+  function write(file: string, data: unknown): void {
+    checkJsonLimits(data);
+    const json = JSON.stringify(data, null, 2);
+    totalBytes += Buffer.byteLength(json);
+    if (totalBytes > 32 * 1024 * 1024) throw new Error("Generated cache exceeds 32 MiB.");
+    fs.writeFileSync(file, json, { mode: 0o600 });
+  }
   const endpointsDir = path.join(cacheDir, "endpoints");
   const schemasDir = path.join(cacheDir, "schemas");
 
@@ -84,12 +152,12 @@ export async function generateCache(
     contact: info["contact"] as CacheInfo["contact"],
     license: info["license"] as CacheInfo["license"],
     specFormat,
-    specSource: url,
+    specSource: safeUrlLabel(url),
     servers,
     securitySchemes: secSchemes,
     globalSecurity,
   };
-  writeJSON(path.join(cacheDir, "info.json"), cacheInfo);
+  write(path.join(cacheDir, "info.json"), cacheInfo);
 
   // --- tags.json ---
   const definedTags = getTags(spec);
@@ -121,7 +189,7 @@ export async function generateCache(
       endpointCount: tagCounts.get(name) ?? 0,
     });
   }
-  writeJSON(path.join(cacheDir, "tags.json"), cacheTags);
+  write(path.join(cacheDir, "tags.json"), cacheTags);
 
   // --- endpoints + paths-index.json ---
   const pathsIndex: CachePathEntry[] = [];
@@ -131,9 +199,11 @@ export async function generateCache(
     const relativePath = `endpoints/${fileName}`;
 
     const operation = op.operation;
-    const parameters = extractParameters(spec, op.path, operation);
-    const requestBody = extractRequestBody(spec, operation);
-    const responses = extractResponses(spec, operation);
+    const budget = createResolveBudget();
+    const parameters = extractParameters(spec, op.path, operation, budget);
+    const requestBody = extractRequestBody(spec, operation, budget);
+    const responses = extractResponses(spec, operation, budget);
+    accountExpansion(budget);
 
     const detail: CacheEndpointDetail = {
       method: op.method,
@@ -148,7 +218,7 @@ export async function generateCache(
       responses,
       security: operation["security"] as Array<Record<string, string[]>> | undefined,
     };
-    writeJSON(path.join(endpointsDir, fileName), detail);
+    write(path.join(endpointsDir, fileName), detail);
 
     pathsIndex.push({
       method: op.method,
@@ -161,7 +231,7 @@ export async function generateCache(
       cacheFile: relativePath,
     });
   }
-  writeJSON(path.join(cacheDir, "paths-index.json"), pathsIndex);
+  write(path.join(cacheDir, "paths-index.json"), pathsIndex);
 
   // --- schemas + schemas-index.json ---
   const schemas = getSchemas(spec);
@@ -170,9 +240,11 @@ export async function generateCache(
   for (const [name, schema] of Object.entries(schemas)) {
     const fileName = schemaCacheFileName(name);
     const relativePath = `schemas/${fileName}`;
-    const resolved = deepResolve(spec, schema) as Record<string, unknown>;
+    const budget = createResolveBudget();
+    const resolved = deepResolve(spec, schema, budget) as Record<string, unknown>;
+    accountExpansion(budget);
 
-    writeJSON(path.join(schemasDir, fileName), resolved);
+    write(path.join(schemasDir, fileName), resolved);
 
     const s = schema as Record<string, unknown>;
     schemasIndex.push({
@@ -185,11 +257,13 @@ export async function generateCache(
       cacheFile: relativePath,
     });
   }
-  writeJSON(path.join(cacheDir, "schemas-index.json"), schemasIndex);
+  write(path.join(cacheDir, "schemas-index.json"), schemasIndex);
 
   // --- meta.json ---
   const meta: CacheMeta = {
-    specUrl: url,
+    specUrl: safeUrlLabel(url),
+    refreshRequiresUrl: safeUrlLabel(url) !== url,
+    contentHash,
     specTitle: (info["title"] as string) ?? "N/A",
     specVersion: (info["version"] as string) ?? "N/A",
     specFormat,
@@ -197,9 +271,9 @@ export async function generateCache(
     schemaCount: schemasIndex.length,
     tagCount: cacheTags.length,
     cachedAt: new Date().toISOString(),
-    cacheDir: path.resolve(cacheDir),
+    cacheDir: publishedDir,
   };
-  writeJSON(path.join(cacheDir, "meta.json"), meta);
+  write(path.join(cacheDir, "meta.json"), meta);
 
   return meta;
 }
@@ -209,22 +283,38 @@ export async function generateCache(
 // ============================================================
 
 export function cacheExists(): boolean {
-  return fs.existsSync(path.join(getCacheDir(), "meta.json"));
+  return getCacheMeta() !== null;
 }
 
-export function getCacheMeta(): CacheMeta | null {
-  if (!cacheExists()) return null;
-  return readCacheJSON<CacheMeta>("meta.json");
+function readMeta(file: string): CacheMeta | null {
+  try {
+    return JSON.parse(fs.readFileSync(file, "utf-8")) as CacheMeta;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw error;
+  }
 }
 
-export function readCacheJSON<T>(relativePath: string): T {
-  const filePath = path.join(getCacheDir(), relativePath);
-  const raw = fs.readFileSync(filePath, "utf-8");
-  return JSON.parse(raw) as T;
+export function getCacheMeta(root = getCacheDir()): CacheMeta | null {
+  const meta = readMeta(path.join(root, "meta.json"));
+  if (!meta) return null;
+  if (!meta.contentHash) return { ...meta, cacheDir: path.resolve(root) };
+  return { ...meta, cacheDir: path.resolve(root, meta.cacheDir) };
 }
 
-export function getCacheFilePath(relativePath: string): string {
-  return path.resolve(getCacheDir(), relativePath);
+export function readCacheJSON<T>(relativePath: string, snapshot?: string): T {
+  return JSON.parse(fs.readFileSync(getCacheFilePath(relativePath, snapshot), "utf-8")) as T;
+}
+
+export function getCacheFilePath(relativePath: string, snapshot?: string): string {
+  const root = getCacheDir();
+  const directory = snapshot ?? getCacheMeta(root)?.cacheDir ?? root;
+  const filePath = path.resolve(directory, relativePath);
+  const relative = path.relative(directory, filePath);
+  if (!relative || relative === ".." || relative.startsWith(".." + path.sep) || path.isAbsolute(relative)) {
+    throw new Error("Invalid cache file path.");
+  }
+  return filePath;
 }
 
 /**
@@ -257,5 +347,5 @@ export function clearCache(): void {
 // ============================================================
 
 function writeJSON(filePath: string, data: unknown): void {
-  fs.writeFileSync(filePath, JSON.stringify(data, null, 2), "utf-8");
+  fs.writeFileSync(filePath, JSON.stringify(data, null, 2), { mode: 0o600 });
 }
