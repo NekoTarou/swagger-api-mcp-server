@@ -52,9 +52,21 @@ npm start
 # 启动时自动加载规范
 SWAGGER_URL=https://petstore.swagger.io/v2/swagger.json npm start
 
-# HTTP 模式 — 多会话 Express 服务器
-npm run start:http
+# HTTP 模式，为每个客户端配置 Bearer Token 和允许加载的规范 URL
+MCP_HTTP_CLIENTS='{"developer":"replace-with-a-random-token"}' \
+  MCP_ALLOWED_SPEC_URLS=https://docs.example.com/openapi.json npm run start:http
 ```
+
+HTTP 客户端连接 `/mcp`，每次请求都要携带 `Authorization: Bearer <token>`。
+为每个客户端生成独立的高熵 Token，跨主机部署时通过反向代理提供 HTTPS。
+`/health` 公开返回基础存活信息，工具发现和会话诊断需要客户端凭据。
+
+规范下载和 API 调用分别配置逗号分隔的 URL 前缀。规则匹配协议、主机、端口和
+完整路径段，例如 `https://inventory.internal/v1` 允许访问该服务的 `/v1`
+及其子路径。HTTP 模式分别以 `SWAGGER_URL` 和 `API_BASE_URL` 作为缺省规则。
+如果某类请求既没有配置列表也没有缺省规则，该类请求没有允许的目标。
+部署时应使用受控 DNS，并在网络出口限制服务可访问的地址。出站请求直连且禁用重定向。
+HTTP 工具只允许有限的标准请求头，包括 Authorization、Cookie 和 X-API-Key。
 
 ## MCP 客户端配置
 
@@ -103,12 +115,30 @@ npm run start:http
 | `swagger_get_info`     | 获取 API 元信息（标题、版本、服务器、认证方案） |
 | `swagger_list_tags`    | 列出所有标签及对应端点数量                      |
 | `swagger_list_paths`   | 列出端点，支持过滤（标签、方法、关键词）和分页  |
-| `swagger_get_endpoint` | 获取端点摘要 + 缓存文件路径（包含完整详情）     |
+| `swagger_get_endpoint` | 获取端点摘要、本地文件路径或完整详情     |
 | `swagger_list_schemas` | 列出 Schema 定义，支持过滤和分页                |
-| `swagger_get_schema`   | 获取 Schema 摘要 + 缓存文件路径（包含完整定义） |
+| `swagger_get_schema`   | 获取 Schema 摘要、本地文件路径或完整定义 |
 | `swagger_search`       | 按关键词搜索端点和 Schema                       |
-| `swagger_call_api`     | 执行 HTTP 请求，支持两阶段确认                  |
+| `swagger_call_api`     | 预览请求，按调用模式和审批结果执行                  |
 | `swagger_set_auth`     | 运行时动态设置或清除 Authorization 请求头       |
+
+### 调用业务 API
+
+`MCP_CALL_MODE` 默认是 `documentation`，只允许读取文档。设为
+`readonly` 可调用 GET、HEAD、OPTIONS，设为 `readwrite` 后也可调用
+POST、PUT、PATCH、DELETE。HTTP 模式要求方法和路径出现在当前会话的规范中，
+并对最终 URL 检查 API 白名单。
+
+先调用 `swagger_call_api` 获取预览，再在 60 秒内提交相同请求，同时带上
+`confirmed: true` 和返回的 `confirmation_id`。确认 ID 绑定当前会话，
+使用一次即失效，新的预览会替换旧确认。写操作还要求客户端支持 MCP 表单
+审批，并把表单展示给用户。审批内容会遮盖凭据字段。写操作应使用能强制真人
+确认的客户端。
+
+`swagger_set_auth` 将 Token 绑定到所选 API 基础 URL，也可通过 `base_url`
+显式指定。凭据保存在当前会话。stdio 可以通过 `API_AUTH_TOKEN` 和
+`API_AUTH_TARGET` 或 `API_BASE_URL` 注入初始凭据，共享 HTTP 服务按会话设置
+上游凭据。
 
 ## 提示词（Prompts）
 
@@ -128,22 +158,14 @@ npm run start:http
 
 ## 缓存架构
 
-加载规范后，解析一次并存储为结构化 JSON 文件：
+stdio 在 `.swagger-cache/snapshots/` 下保存不可变快照，并通过原子更新
+`meta.json` 切换当前快照。文档内容相同时复用已有快照。旧版平铺缓存
+仍可读取，下一次成功加载会创建新快照。stdio 保留旧快照，以便读取先前
+返回的文件路径。HTTP 为每个会话使用私有临时快照，关闭会话时清理。
 
-```
-.swagger-cache/
-├── meta.json              # 缓存元信息（URL、数量统计、时间戳）
-├── info.json              # 完整 API 信息（标题、服务器、认证）
-├── tags.json              # 标签列表及端点数量
-├── paths-index.json       # 端点索引，用于快速查找
-├── schemas-index.json     # Schema 索引，用于快速查找
-├── endpoints/             # 每个端点一个文件（已深度解析 $ref）
-│   └── GET__users__{id}.json
-└── schemas/               # 每个 Schema 一个文件（已深度解析 $ref）
-    └── User.json
-```
-
-工具返回简短摘要和文件路径，LLM 按需通过 `Read` 工具读取完整详情 — 每次调用可节省 **85-95% 的 token**。
+`swagger_get_endpoint` 和 `swagger_get_schema` 支持 `output: "summary"`、
+`"file"` 或 `"full"`。stdio 默认保留摘要加本地路径，HTTP 默认直接返回
+JSON，详情较大时可请求摘要。stdio 使用 `"file"` 可只返回本地路径。
 
 ## 环境变量
 
@@ -154,8 +176,13 @@ npm run start:http
 | `MCP_PORT`           | `3000`           | HTTP 服务器端口                                                       |
 | `MCP_HOST`           | `0.0.0.0`        | HTTP 服务器主机                                                       |
 | `API_BASE_URL`       | _(空)_           | 覆盖 API 调用的基础 URL                                               |
-| `API_AUTH_TOKEN`     | _(空)_           | 初始 Authorization 请求头值（可通过 `swagger_set_auth` 在运行时更新） |
-| `CACHE_DIR`          | `.swagger-cache` | 自定义缓存目录路径                                                    |
+| `API_AUTH_TOKEN` | _(空)_ | stdio 的初始上游 Authorization 值 |
+| `API_AUTH_TARGET` | `API_BASE_URL` | 可接收 stdio 环境凭据的 API 基础 URL |
+| `MCP_HTTP_CLIENTS` | _(HTTP 必填)_ | 客户端标识到独立 Bearer Token 的 JSON 映射 |
+| `MCP_ALLOWED_SPEC_URLS` | `SWAGGER_URL`（HTTP） | 逗号分隔的规范 URL 前缀 |
+| `MCP_ALLOWED_API_URLS` | `API_BASE_URL`（HTTP） | 逗号分隔的 API URL 前缀 |
+| `MCP_CALL_MODE` | `documentation` | `documentation`、`readonly` 或 `readwrite` |
+| `CACHE_DIR`          | `.swagger-cache` | stdio 持久缓存目录                                                    |
 | `SESSION_TIMEOUT_MS` | `1800000`        | HTTP 会话超时时间（30 分钟）                                          |
 | `MAX_SESSIONS`       | `100`            | 最大并发 HTTP 会话数                                                  |
 

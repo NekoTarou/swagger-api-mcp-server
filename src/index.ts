@@ -2,6 +2,9 @@
 
 import "dotenv/config";
 import fs from "node:fs";
+import os from "node:os";
+import type { RequestHandlerExtra } from "@modelcontextprotocol/sdk/shared/protocol.js";
+import { isInitializeRequest, type ServerRequest, type ServerNotification } from "@modelcontextprotocol/sdk/types.js";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -11,7 +14,6 @@ import express from "express";
 import axios from "axios";
 import yaml from "js-yaml";
 import { z } from "zod";
-import { zodToJsonSchema } from "zod-to-json-schema";
 
 import type { ToolMetadata, SessionInfo } from "./types.js";
 import type { CacheInfo, CachePathEntry, CacheSchemaEntry, CacheTag } from "./cache-types.js";
@@ -32,19 +34,16 @@ const PKG_VERSION: string = (() => {
 })();
 import {
   getSpecVersion,
-  getServers,
+  checkJsonLimits,
   handleError,
   truncateIfNeeded,
 } from "./utils.js";
+import { generateCache, getCacheDir } from "./cache.js";
+import { SessionState } from "./session.js";
 import {
-  generateCache,
-  clearCache,
-  cacheExists,
-  getCacheMeta,
-  readCacheJSON,
-  getCacheFilePath,
-  ensureCacheLoaded,
-} from "./cache.js";
+  createHttpAuthenticator, parseOutboundUrl, redactFields, resolveApiTarget, safeUrlLabel,
+  redactRequestSecrets, targetHeaders, TargetPolicy, withinTarget,
+} from "./policy.js";
 
 // ============================================================
 // Environment Configuration
@@ -55,7 +54,23 @@ const TRANSPORT = process.env.TRANSPORT ?? "stdio";
 const MCP_PORT = parseInt(process.env.MCP_PORT ?? "3000", 10);
 const MCP_HOST = process.env.MCP_HOST ?? "0.0.0.0";
 const API_BASE_URL = process.env.API_BASE_URL ?? "";
-let apiAuthToken = process.env.API_AUTH_TOKEN ?? "";
+const remote = TRANSPORT === "http";
+const callMode = process.env.MCP_CALL_MODE || "documentation";
+const specTargets = remote || process.env.MCP_ALLOWED_SPEC_URLS !== undefined
+  ? new TargetPolicy(process.env.MCP_ALLOWED_SPEC_URLS, SWAGGER_URL)
+  : undefined;
+const apiTargets = remote || process.env.MCP_ALLOWED_API_URLS !== undefined
+  ? new TargetPolicy(process.env.MCP_ALLOWED_API_URLS, API_BASE_URL)
+  : undefined;
+const HTTP_LIMITS = {
+  proxy: false as const,
+  maxRedirects: 0,
+  timeout: 30_000,
+  maxContentLength: 2 * 1024 * 1024,
+  maxBodyLength: 1024 * 1024,
+};
+const methods = new Set(["GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE"]);
+const readMethods = new Set(["GET", "HEAD", "OPTIONS"]);
 
 // Session management (HTTP mode)
 const SESSION_TIMEOUT_MS = parseInt(process.env.SESSION_TIMEOUT_MS ?? "1800000", 10);
@@ -67,113 +82,117 @@ const ENABLE_SESSION_DEBUG = process.env.ENABLE_SESSION_DEBUG === "true";
 // Global State
 // ============================================================
 
-let loadedSpec: Record<string, unknown> | null = null;
-let specSourceUrl: string = "";
-
 const toolRegistry = new Map<string, ToolMetadata>();
 
 // ============================================================
 // Spec Loading
 // ============================================================
 
-async function loadSpecFromUrl(
+async function loadAndCache(
+  state: SessionState,
   url: string,
   headers?: Record<string, string>
-): Promise<Record<string, unknown>> {
-  const requestHeaders: Record<string, string> = {
-    Accept: "application/json, application/yaml, text/yaml, */*",
-    ...headers,
-  };
-
-  const response = await axios.get(url, {
-    headers: requestHeaders,
-    timeout: 30000,
-    responseType: "text",
-  });
-
-  let data = response.data;
-  if (typeof data === "string") {
-    // Try JSON first, then YAML
+): Promise<string> {
+  if (state.loading || state.calling) throw new Error("Another operation is in progress for this session.");
+  state.loading = true;
+  try {
+    const target = specTargets?.check(url) ?? parseOutboundUrl(url);
+    const requestHeaders = targetHeaders(headers, state.remote);
+    const signal = AbortSignal.any([state.lifetime.signal, AbortSignal.timeout(30_000)]);
+    let data: unknown;
     try {
-      data = JSON.parse(data);
+      const response = await axios.get<string>(target.href, {
+        ...HTTP_LIMITS,
+        headers: { accept: "application/json, application/yaml, text/yaml", ...requestHeaders },
+        responseType: "text",
+        signal,
+      });
+      data = response.data;
+    } catch (error) {
+      throw outboundError("Could not fetch spec", error);
+    }
+    if (typeof data === "string") {
+      const raw = data;
+      try {
+        data = JSON.parse(raw);
+      } catch {
+        try {
+          data = yaml.load(raw, { schema: yaml.JSON_SCHEMA });
+        } catch {
+          throw new Error("Invalid Swagger/OpenAPI JSON or YAML.");
+        }
+      }
+    }
+    if (!data || typeof data !== "object" || Array.isArray(data) ||
+        getSpecVersion(data as Record<string, unknown>) === "unknown") {
+      throw new Error("Unrecognized spec format. Expected Swagger 2.0 or OpenAPI 3.x.");
+    }
+
+    signal.throwIfAborted();
+    const meta = await generateCache(data as Record<string, unknown>, target.href, state.root);
+    state.publish(meta, target.href, requestHeaders);
+    return truncateIfNeeded([
+      "Spec loaded and cached successfully!",
+      "",
+      `- **Format:** ${meta.specFormat}`,
+      `- **Title:** ${meta.specTitle}`,
+      `- **Version:** ${meta.specVersion}`,
+      `- **Endpoints:** ${meta.endpointCount}`,
+      `- **Schemas:** ${meta.schemaCount}`,
+      `- **Tags:** ${meta.tagCount}`,
+      `- **Source:** ${meta.specUrl}`,
+      state.remote ? "" : `- **Cache:** ${meta.cacheDir}`,
+    ].join("\n"));
+  } finally {
+    state.loading = false;
+  }
+}
+
+function outboundError(message: string, error: unknown): Error {
+  if (axios.isAxiosError(error) && error.response) {
+    return new Error(`${message} (HTTP ${error.response.status}).`);
+  }
+  return new Error(`${message}. Check connectivity and request size limits.`);
+}
+
+function apiBase(state: SessionState, override?: string): URL {
+  const server = state.meta && state.read<CacheInfo>("info.json").servers[0]?.url;
+  let base = override ?? (API_BASE_URL || server);
+  if (!base) throw new Error("Provide base_url, set API_BASE_URL, or load a spec with a server URL.");
+  if (server === base && override === undefined && !API_BASE_URL && state.sourceUrl) {
+    try {
+      base = new URL(base, state.sourceUrl).href;
     } catch {
-      data = yaml.load(data);
+      throw new Error("Invalid API server URL in the spec.");
     }
   }
-
-  if (!data || typeof data !== "object") {
-    throw new Error("Invalid spec: parsed result is not an object");
-  }
-
-  const spec = data as Record<string, unknown>;
-  const version = getSpecVersion(spec);
-  if (version === "unknown") {
-    throw new Error(
-      "Unrecognized spec format. Expected Swagger 2.0 or OpenAPI 3.x. " +
-        'Ensure the document has a "swagger" or "openapi" field.'
-    );
-  }
-
-  return spec;
+  const url = parseOutboundUrl(base);
+  if (url.search) throw new Error("API base URL cannot contain a query.");
+  return url;
 }
 
-function ensureSpecLoaded(): Record<string, unknown> {
-  if (!loadedSpec) {
-    throw new Error(
-      "No Swagger/OpenAPI spec loaded. Use swagger_load_spec to load one first, " +
-        "or set SWAGGER_URL environment variable."
-    );
-  }
-  return loadedSpec;
+function baseScope(base: URL): string {
+  return base.origin + base.pathname.replace(/\/+$/, "");
 }
 
-/**
- * Load spec and generate cache. Returns summary text.
- */
-async function loadAndCache(
-  url: string,
-  headers?: Record<string, string>
-): Promise<{ spec: Record<string, unknown>; summary: string }> {
-  const spec = await loadSpecFromUrl(url, headers);
-  loadedSpec = spec;
-  specSourceUrl = url;
+function visibleServerUrl(url: string): string {
+  return url.split(/[?#]/, 1)[0].replace(/^([a-z][a-z0-9+.-]*:)?\/\/[^/]*@/i, "$1//");
+}
 
-  // Check if cache already exists for same URL
-  const existingMeta = getCacheMeta();
-  if (existingMeta && existingMeta.specUrl === url) {
-    const version = getSpecVersion(spec);
-    const info = (spec["info"] as Record<string, unknown>) ?? {};
-    const summary = [
-      `Spec loaded (cache reused).`,
-      ``,
-      `- **Format:** ${version === "2.0" ? "Swagger 2.0" : `OpenAPI ${spec["openapi"]}`}`,
-      `- **Title:** ${info["title"] ?? "N/A"}`,
-      `- **Version:** ${info["version"] ?? "N/A"}`,
-      `- **Endpoints:** ${existingMeta.endpointCount}`,
-      `- **Schemas:** ${existingMeta.schemaCount}`,
-      `- **Tags:** ${existingMeta.tagCount}`,
-      `- **Source:** ${url}`,
-      `- **Cache:** ${existingMeta.cacheDir}`,
-    ];
-    return { spec, summary: summary.join("\n") };
+function resourceJson(value: unknown): string {
+  const json = JSON.stringify(value, null, 2);
+  if (json.length > 50_000) throw new Error("Resource exceeds the output limit. Use the matching paginated tool.");
+  return json;
+}
+
+function details(state: SessionState, cacheFile: string, output?: "summary" | "file" | "full"): string {
+  if (output === "full" || (state.remote && output === undefined)) {
+    const json = JSON.stringify(state.read(cacheFile), null, 2);
+    if (json.length > 50_000) throw new Error("Full detail exceeds the output limit. Request the summary.");
+    return json;
   }
-
-  // Generate fresh cache
-  const meta = await generateCache(spec, url);
-
-  const summary = [
-    `Spec loaded and cached successfully!`,
-    ``,
-    `- **Format:** ${meta.specFormat}`,
-    `- **Title:** ${meta.specTitle}`,
-    `- **Version:** ${meta.specVersion}`,
-    `- **Endpoints:** ${meta.endpointCount}`,
-    `- **Schemas:** ${meta.schemaCount}`,
-    `- **Tags:** ${meta.tagCount}`,
-    `- **Source:** ${url}`,
-    `- **Cache:** ${meta.cacheDir}`,
-  ];
-  return { spec, summary: summary.join("\n") };
+  if (output === "file" && state.remote) throw new Error("File output requires stdio. Request full output over HTTP.");
+  return output === "file" ? state.file(cacheFile) : "";
 }
 
 // ============================================================
@@ -189,7 +208,7 @@ function registerToolWithMetadata(
     inputSchema: z.ZodTypeAny;
     annotations: ToolMetadata["annotations"];
   },
-  handler: (params: Record<string, unknown>) => Promise<{
+  handler: (params: unknown, extra: RequestHandlerExtra<ServerRequest, ServerNotification>) => Promise<{
     isError?: boolean;
     content: Array<{ type: "text"; text: string }>;
   }>
@@ -216,7 +235,7 @@ function toolMetadataToJson(meta: ToolMetadata): Record<string, unknown> {
     name: meta.name,
     title: meta.title,
     description: meta.description,
-    inputSchema: zodToJsonSchema(meta.inputSchema),
+    inputSchema: z.toJSONSchema(meta.inputSchema, { io: "input" }),
     annotations: meta.annotations,
   };
 }
@@ -225,15 +244,15 @@ function toolMetadataToJson(meta: ToolMetadata): Record<string, unknown> {
 // Server Factory
 // ============================================================
 
-function createServer(): McpServer {
+function createServer(state: SessionState): McpServer {
   const server = new McpServer({
     name: "swagger-api-mcp-server",
     version: PKG_VERSION,
   });
 
-  registerTools(server);
+  registerTools(server, state);
   registerPrompts(server);
-  registerResources(server);
+  registerResources(server, state);
   return server;
 }
 
@@ -241,7 +260,7 @@ function createServer(): McpServer {
 // Tool Definitions
 // ============================================================
 
-function registerTools(server: McpServer): void {
+function registerTools(server: McpServer, state: SessionState): void {
   // --------------------------------------------------------
   // 1. swagger_load_spec
   // --------------------------------------------------------
@@ -249,7 +268,7 @@ function registerTools(server: McpServer): void {
     .object({
       url: z.string().min(1, "URL is required").describe("URL of the Swagger/OpenAPI spec (JSON or YAML)"),
       headers: z
-        .record(z.string())
+        .record(z.string(), z.string())
         .optional()
         .describe("Optional HTTP headers for fetching the spec (e.g. authorization)"),
     })
@@ -276,7 +295,7 @@ function registerTools(server: McpServer): void {
     async (params) => {
       try {
         const { url, headers } = params as z.infer<typeof LoadSpecSchema>;
-        const { summary } = await loadAndCache(url, headers);
+        const summary = await loadAndCache(state, url, headers);
         return {
           content: [{ type: "text" as const, text: summary }],
         };
@@ -299,7 +318,7 @@ function registerTools(server: McpServer): void {
         .optional()
         .describe("URL of the spec to reload. If omitted, re-fetches the previously loaded URL."),
       headers: z
-        .record(z.string())
+        .record(z.string(), z.string())
         .optional()
         .describe("Optional HTTP headers for fetching the spec"),
     })
@@ -324,42 +343,11 @@ function registerTools(server: McpServer): void {
     async (params) => {
       try {
         const { url, headers } = params as z.infer<typeof UpdateCacheSchema>;
-        const targetUrl = url ?? specSourceUrl;
-        if (!targetUrl) {
-          return {
-            isError: true,
-            content: [
-              {
-                type: "text" as const,
-                text: "No URL provided and no spec was previously loaded. Provide a url parameter.",
-              },
-            ],
-          };
-        }
-
-        // Clear old cache and regenerate
-        clearCache();
-        const spec = await loadSpecFromUrl(targetUrl, headers);
-        loadedSpec = spec;
-        specSourceUrl = targetUrl;
-        const meta = await generateCache(spec, targetUrl);
-
-        const summary = [
-          `Cache rebuilt successfully!`,
-          ``,
-          `- **Format:** ${meta.specFormat}`,
-          `- **Title:** ${meta.specTitle}`,
-          `- **Version:** ${meta.specVersion}`,
-          `- **Endpoints:** ${meta.endpointCount}`,
-          `- **Schemas:** ${meta.schemaCount}`,
-          `- **Tags:** ${meta.tagCount}`,
-          `- **Source:** ${targetUrl}`,
-          `- **Cache:** ${meta.cacheDir}`,
-        ];
-
-        return {
-          content: [{ type: "text" as const, text: summary.join("\n") }],
-        };
+        const targetUrl = url ?? state.sourceUrl;
+        if (!targetUrl) throw new Error("Provide the spec URL to refresh the cache.");
+        const sameSource = targetUrl === state.sourceUrl;
+        const summary = await loadAndCache(state, targetUrl, headers ?? (sameSource ? state.specHeaders : undefined));
+        return { content: [{ type: "text" as const, text: summary }] };
       } catch (error) {
         return {
           isError: true,
@@ -394,17 +382,17 @@ function registerTools(server: McpServer): void {
     },
     async () => {
       try {
-        const meta = ensureCacheLoaded();
-        const infoPath = getCacheFilePath("info.json");
-        const info = readCacheJSON<CacheInfo>("info.json");
+        state.requireCache();
+        const infoPath = state.file("info.json");
+        const info = state.read<CacheInfo>("info.json");
 
         const lines = [
           `**${info.title}** v${info.version} (${info.specFormat})`,
           info.description ? `${info.description.slice(0, 200)}` : "",
-          `Servers: ${info.servers.map((s) => s.url).join(", ") || "none"}`,
+          `Servers: ${info.servers.map((s) => visibleServerUrl(s.url)).join(", ") || "none"}`,
           `Security schemes: ${Object.keys(info.securitySchemes).join(", ") || "none"}`,
           ``,
-          `Full details: ${infoPath}`,
+          state.remote ? "Full details: swagger://api/info" : `Full details: ${infoPath}`,
         ].filter(Boolean);
 
         return {
@@ -442,8 +430,8 @@ function registerTools(server: McpServer): void {
     },
     async () => {
       try {
-        ensureCacheLoaded();
-        const tags = readCacheJSON<CacheTag[]>("tags.json");
+        state.requireCache();
+        const tags = state.read<CacheTag[]>("tags.json");
 
         const lines: string[] = [];
         lines.push(`# API Tags (${tags.length} total)`);
@@ -521,12 +509,12 @@ function registerTools(server: McpServer): void {
     },
     async (params) => {
       try {
-        ensureCacheLoaded();
+        state.requireCache();
         const { tag, method, keyword, limit, offset } = params as z.infer<
           typeof ListPathsSchema
         >;
 
-        let entries = readCacheJSON<CachePathEntry[]>("paths-index.json");
+        let entries = state.read<CachePathEntry[]>("paths-index.json");
 
         // Apply filters
         if (tag) {
@@ -592,6 +580,7 @@ function registerTools(server: McpServer): void {
     .object({
       path: z.string().min(1).describe("API endpoint path (e.g. /users/{id})"),
       method: z.string().min(1).describe("HTTP method (GET, POST, PUT, DELETE, etc.)"),
+      output: z.enum(["summary", "file", "full"]).optional().describe("Output format (default: full over HTTP, summary and file path over stdio)"),
     })
     .strict();
 
@@ -614,11 +603,11 @@ function registerTools(server: McpServer): void {
     },
     async (params) => {
       try {
-        ensureCacheLoaded();
-        const { path: apiPath, method } = params as z.infer<typeof GetEndpointSchema>;
+        state.requireCache();
+        const { path: apiPath, method, output } = params as z.infer<typeof GetEndpointSchema>;
         const m = method.toUpperCase();
 
-        const index = readCacheJSON<CachePathEntry[]>("paths-index.json");
+        const index = state.read<CachePathEntry[]>("paths-index.json");
         const entry = index.find(
           (e) => e.path === apiPath && e.method === m
         );
@@ -651,7 +640,8 @@ function registerTools(server: McpServer): void {
           };
         }
 
-        const filePath = getCacheFilePath(entry.cacheFile);
+        const detail = details(state, entry.cacheFile, output);
+        if (detail) return { content: [{ type: "text" as const, text: detail }] };
         const deprecated = entry.deprecated ? " [DEPRECATED]" : "";
         const lines = [
           `**${entry.method} ${entry.path}**${deprecated}`,
@@ -659,7 +649,7 @@ function registerTools(server: McpServer): void {
           entry.operationId ? `Operation ID: \`${entry.operationId}\`` : "",
           entry.tags.length > 0 ? `Tags: ${entry.tags.join(", ")}` : "",
           ``,
-          `Full details: ${filePath}`,
+          !state.remote && output === undefined ? `Full details: ${state.file(entry.cacheFile)}` : "",
         ].filter(Boolean);
 
         return {
@@ -714,10 +704,10 @@ function registerTools(server: McpServer): void {
     },
     async (params) => {
       try {
-        ensureCacheLoaded();
+        state.requireCache();
         const { keyword, limit, offset } = params as z.infer<typeof ListSchemasSchema>;
 
-        let entries = readCacheJSON<CacheSchemaEntry[]>("schemas-index.json");
+        let entries = state.read<CacheSchemaEntry[]>("schemas-index.json");
 
         if (keyword) {
           const kw = keyword.toLowerCase();
@@ -773,6 +763,7 @@ function registerTools(server: McpServer): void {
   const GetSchemaSchema = z
     .object({
       name: z.string().min(1).describe("Schema/model name (e.g. 'User', 'OrderResponse')"),
+      output: z.enum(["summary", "file", "full"]).optional().describe("Output format (default: full over HTTP, summary and file path over stdio)"),
     })
     .strict();
 
@@ -796,10 +787,10 @@ function registerTools(server: McpServer): void {
     },
     async (params) => {
       try {
-        ensureCacheLoaded();
-        const { name } = params as z.infer<typeof GetSchemaSchema>;
+        state.requireCache();
+        const { name, output } = params as z.infer<typeof GetSchemaSchema>;
 
-        const index = readCacheJSON<CacheSchemaEntry[]>("schemas-index.json");
+        const index = state.read<CacheSchemaEntry[]>("schemas-index.json");
         const entry = index.find((e) => e.name === name);
 
         if (!entry) {
@@ -817,12 +808,13 @@ function registerTools(server: McpServer): void {
           };
         }
 
-        const filePath = getCacheFilePath(entry.cacheFile);
+        const detail = details(state, entry.cacheFile, output);
+        if (detail) return { content: [{ type: "text" as const, text: detail }] };
         const lines = [
           `**${entry.name}** (\`${entry.type ?? "object"}\`, ${entry.propertyCount} properties)`,
           entry.description ? entry.description.slice(0, 200) : "",
           ``,
-          `Full schema: ${filePath}`,
+          !state.remote && output === undefined ? `Full schema: ${state.file(entry.cacheFile)}` : "",
         ].filter(Boolean);
 
         return {
@@ -869,7 +861,7 @@ function registerTools(server: McpServer): void {
     },
     async (params) => {
       try {
-        ensureCacheLoaded();
+        state.requireCache();
         const { keyword, scope } = params as z.infer<typeof SearchSchema>;
         const kw = keyword.toLowerCase();
 
@@ -879,7 +871,7 @@ function registerTools(server: McpServer): void {
 
         // Search paths
         if (scope === "all" || scope === "paths") {
-          const index = readCacheJSON<CachePathEntry[]>("paths-index.json");
+          const index = state.read<CachePathEntry[]>("paths-index.json");
           const matches = index.filter((e) => {
             return (
               e.path.toLowerCase().includes(kw) ||
@@ -892,11 +884,10 @@ function registerTools(server: McpServer): void {
           lines.push(`## Endpoints (${matches.length} matches)`);
           lines.push(``);
           for (const e of matches.slice(0, 30)) {
-            const filePath = getCacheFilePath(e.cacheFile);
             lines.push(
               `- **${e.method}** \`${e.path}\`${e.summary ? ` — ${e.summary}` : ""}`
             );
-            lines.push(`  ${filePath}`);
+            if (!state.remote) lines.push(`  ${state.file(e.cacheFile)}`);
           }
           if (matches.length > 30) {
             lines.push(`  *(${matches.length - 30} more matches...)*`);
@@ -909,7 +900,7 @@ function registerTools(server: McpServer): void {
 
         // Search schemas
         if (scope === "all" || scope === "schemas") {
-          const index = readCacheJSON<CacheSchemaEntry[]>("schemas-index.json");
+          const index = state.read<CacheSchemaEntry[]>("schemas-index.json");
           const matches = index.filter((e) => {
             return (
               e.name.toLowerCase().includes(kw) ||
@@ -920,9 +911,8 @@ function registerTools(server: McpServer): void {
           lines.push(`## Schemas (${matches.length} matches)`);
           lines.push(``);
           for (const e of matches.slice(0, 20)) {
-            const filePath = getCacheFilePath(e.cacheFile);
             lines.push(`- **${e.name}** (\`${e.type ?? "object"}\`, ${e.propertyCount} props)`);
-            lines.push(`  ${filePath}`);
+            if (!state.remote) lines.push(`  ${state.file(e.cacheFile)}`);
           }
           if (matches.length > 20) {
             lines.push(`  *(${matches.length - 20} more matches...)*`);
@@ -956,15 +946,15 @@ function registerTools(server: McpServer): void {
         .min(1)
         .describe("HTTP method (GET, POST, PUT, DELETE, etc.)"),
       path_params: z
-        .record(z.string())
+        .record(z.string(), z.string())
         .optional()
         .describe("Path parameter values (e.g. { id: '123' })"),
       query_params: z
-        .record(z.union([z.string(), z.number(), z.boolean()]))
+        .record(z.string(), z.union([z.string(), z.number(), z.boolean()]))
         .optional()
         .describe("Query parameters"),
       headers: z
-        .record(z.string())
+        .record(z.string(), z.string())
         .optional()
         .describe("Additional request headers"),
       body: z.unknown().optional().describe("Request body (JSON)"),
@@ -972,6 +962,7 @@ function registerTools(server: McpServer): void {
         .string()
         .optional()
         .describe("Override base URL (default from spec or API_BASE_URL env)"),
+      confirmation_id: z.string().uuid().optional().describe("One-time ID returned by the preview"),
       confirmed: z
         .boolean()
         .default(false)
@@ -989,7 +980,7 @@ function registerTools(server: McpServer): void {
       title: "Call API Endpoint",
       description:
         "Execute an actual HTTP request to an API endpoint. Uses a 2-phase confirmation: " +
-        "first call shows a preview of the request, second call with confirmed=true executes it. " +
+        "Preview first, then repeat the same request with confirmed=true and its confirmation_id. " +
         "Uses the base URL from the spec, API_BASE_URL env var, or the base_url parameter.",
       inputSchema: CallApiSchema,
       annotations: {
@@ -999,182 +990,119 @@ function registerTools(server: McpServer): void {
         openWorldHint: true,
       },
     },
-    async (params) => {
+    async (params, extra) => {
       try {
-        const {
-          path,
-          method,
-          path_params,
-          query_params,
-          headers,
-          body,
-          base_url,
-          confirmed,
-        } = params as z.infer<typeof CallApiSchema>;
-
-        // Determine base URL
-        let baseUrl = base_url ?? API_BASE_URL;
-        if (!baseUrl && loadedSpec) {
-          const servers = getServers(loadedSpec);
-          if (servers.length > 0) {
-            baseUrl = servers[0].url;
-          }
+        const { path: operation, method, path_params, query_params, headers, body, base_url,
+          confirmed, confirmation_id } = params as z.infer<typeof CallApiSchema>;
+        const verb = method.toUpperCase();
+        if (!methods.has(verb)) throw new Error("Unsupported HTTP method.");
+        if (callMode === "documentation" || (callMode === "readonly" && !readMethods.has(verb))) {
+          throw new Error("This API method is disabled by MCP_CALL_MODE.");
         }
-        // Fallback: try cache info
-        if (!baseUrl && cacheExists()) {
-          try {
-            const info = readCacheJSON<CacheInfo>("info.json");
-            if (info.servers.length > 0) {
-              baseUrl = info.servers[0].url;
-            }
-          } catch {
-            // ignore
-          }
-        }
-        if (!baseUrl) {
-          return {
-            isError: true,
-            content: [
-              {
-                type: "text" as const,
-                text: "Error: No base URL available. Provide base_url parameter, set API_BASE_URL env var, or load a spec with server info.",
-              },
-            ],
-          };
+        if (state.loading || state.calling) throw new Error("Another operation is in progress for this session.");
+        if (state.remote && !state.read<CachePathEntry[]>("paths-index.json").some(
+          (entry) => entry.path === operation && entry.method === verb,
+        )) {
+          throw new Error("API operation is not in the session's loaded spec.");
         }
 
-        // Remove trailing slash from baseUrl
-        baseUrl = baseUrl.replace(/\/+$/, "");
-
-        // Substitute path parameters
-        let resolvedPath = path;
-        if (path_params) {
-          for (const [key, value] of Object.entries(path_params)) {
-            resolvedPath = resolvedPath.replace(`{${key}}`, encodeURIComponent(value));
-          }
+        checkJsonLimits({ path_params, body, query_params });
+        const base = apiBase(state, base_url);
+        const target = resolveApiTarget(base.href, operation, path_params);
+        const querySize = new URLSearchParams(Object.entries(query_params ?? {}).map(
+          ([name, value]) => [name, String(value)],
+        )).toString().length;
+        if (target.href.length + querySize > 8192) throw new Error("API URL and query exceed 8192 characters.");
+        apiTargets?.check(target.href);
+        const requestHeaders = {
+          "content-type": "application/json",
+          accept: "application/json",
+          ...targetHeaders(headers, state.remote),
+        } as Record<string, string>;
+        if (state.auth && state.auth.base === baseScope(base) && withinTarget(target, base)) {
+          requestHeaders.authorization = state.auth.token;
         }
-
-        const fullUrl = `${baseUrl}${resolvedPath}`;
-        const m = method.toUpperCase();
-
-        // Build preview
+        const request = { method: verb, url: target.href, query_params, requestHeaders, body };
         const preview = [
-          `## API Call Preview`,
-          ``,
-          `- **Method:** ${m}`,
-          `- **URL:** ${fullUrl}`,
-        ];
-
-        if (query_params && Object.keys(query_params).length > 0) {
-          preview.push(`- **Query Params:** ${JSON.stringify(query_params)}`);
-        }
-        if (headers && Object.keys(headers).length > 0) {
-          preview.push(`- **Custom Headers:** ${JSON.stringify(headers)}`);
-        }
-        if (apiAuthToken) {
-          preview.push(`- **Auth:** Token configured`);
-        }
-        if (body !== undefined) {
-          preview.push(`- **Body:**`);
-          preview.push("```json");
-          preview.push(JSON.stringify(body, null, 2));
-          preview.push("```");
-        }
-
+          `Method: ${verb}`,
+          `URL: ${baseScope(base)}${operation}`,
+          path_params ? `Path parameters: ${JSON.stringify(redactFields(path_params))}` : "",
+          query_params ? `Query parameters: ${JSON.stringify(redactFields(query_params))}` : "",
+          headers ? `Custom header names: ${Object.keys(headers).join(", ")}` : "",
+          requestHeaders.authorization ? "Authorization configured" : "",
+          body === undefined ? "" : `Body: ${JSON.stringify(redactFields(body))}`,
+        ].filter(Boolean).join("\n");
+        const safePreview = redactRequestSecrets(preview, requestHeaders);
+        if (safePreview.length > 10_000) throw new Error("Request is too large to preview.");
         if (!confirmed) {
-          preview.push(``);
-          preview.push(
-            `This is a preview. Set \`confirmed: true\` to execute the request.`
-          );
+          const id = state.approvals.issue(request);
           return {
-            content: [{ type: "text" as const, text: preview.join("\n") }],
+            content: [{
+              type: "text" as const,
+              text: `## API Call Preview\n\n${safePreview}\n\nconfirmation_id: ${id}\nRepeat the request with confirmed: true and this confirmation_id within 60 seconds.`,
+            }],
           };
         }
-
-        // Execute the request
-        const requestHeaders: Record<string, string> = {
-          "Content-Type": "application/json",
-          Accept: "application/json",
-          ...headers,
-        };
-        if (apiAuthToken) {
-          requestHeaders["Authorization"] = apiAuthToken;
+        if (!state.approvals.consume(confirmation_id, request)) {
+          throw new Error("Preview this exact request again to get a valid confirmation_id.");
         }
 
-        const response = await axios({
-          method: m.toLowerCase() as "get" | "post" | "put" | "delete" | "patch" | "head" | "options",
-          url: fullUrl,
-          params: query_params,
-          data: body,
-          headers: requestHeaders,
-          timeout: 30000,
-          validateStatus: () => true, // Accept all status codes
-        });
-
-        const result = [
-          `## API Response`,
-          ``,
-          `- **Status:** ${response.status} ${response.statusText}`,
-          `- **URL:** ${m} ${fullUrl}`,
-        ];
-
-        // Response headers (selected)
-        const respHeaders = response.headers;
-        const importantHeaders = [
-          "content-type",
-          "x-request-id",
-          "x-rate-limit-remaining",
-          "retry-after",
-        ];
-        const headerLines: string[] = [];
-        for (const h of importantHeaders) {
-          if (respHeaders[h]) {
-            headerLines.push(`  - ${h}: ${respHeaders[h]}`);
+        state.calling = true;
+        try {
+          const cancellation = AbortSignal.any([state.lifetime.signal, extra.signal]);
+          if (!readMethods.has(verb)) {
+            if (!server.server.getClientCapabilities()?.elicitation?.form) {
+              throw new Error("Write calls require a client that supports MCP form approval.");
+            }
+            const approval = await server.server.elicitInput({
+              mode: "form",
+              message: `Approve this API write?\n\n${safePreview}`,
+              requestedSchema: { type: "object", properties: {} },
+            }, { relatedRequestId: extra.requestId, signal: cancellation, timeout: 60_000 });
+            if (approval.action !== "accept") throw new Error("The API write was not approved.");
           }
-        }
-        if (headerLines.length > 0) {
-          result.push(`- **Response Headers:**`);
-          result.push(...headerLines);
-        }
 
-        // Response body
-        result.push(``);
-        result.push(`### Response Body`);
-        result.push("```json");
-        const bodyStr =
-          typeof response.data === "string"
-            ? response.data
-            : JSON.stringify(response.data, null, 2);
-        result.push(bodyStr.slice(0, 10000));
-        if (bodyStr.length > 10000) {
-          result.push(`... (truncated, total ${bodyStr.length} characters)`);
-        }
-        result.push("```");
+          const response = await axios.request<string>({
+            ...HTTP_LIMITS,
+            method: verb,
+            url: target.href,
+            params: query_params,
+            data: body,
+            headers: requestHeaders,
+            responseType: "text",
+            signal: AbortSignal.any([cancellation, AbortSignal.timeout(30_000)]),
+            validateStatus: () => true,
+          });
 
-        return {
-          content: [{ type: "text" as const, text: truncateIfNeeded(result.join("\n")) }],
-        };
+          let responseBody = response.data ?? "";
+          try {
+            const parsed: unknown = JSON.parse(responseBody);
+            checkJsonLimits(parsed);
+            responseBody = JSON.stringify(redactFields(parsed), null, 2);
+          } catch (error) {
+            if (!(error instanceof SyntaxError)) throw error;
+          }
+          responseBody = redactRequestSecrets(responseBody, requestHeaders);
+          const text = [
+            "## API Response", "",
+            `- **Status:** ${response.status}`,
+            `- **Operation:** ${verb} ${operation}`,
+            "",
+            "### Response Body",
+            responseBody.slice(0, 10_000),
+            responseBody.length > 10_000 ? "(Response truncated.)" : "",
+          ].join("\n");
+          return { content: [{ type: "text" as const, text }] };
+        } finally {
+          state.calling = false;
+        }
       } catch (error) {
-        if (axios.isAxiosError(error)) {
-          const parts = [`Error calling API:`];
-          if (error.response) {
-            parts.push(`Status: ${error.response.status} ${error.response.statusText}`);
-            parts.push(`Body: ${JSON.stringify(error.response.data).slice(0, 2000)}`);
-          } else if (error.code === "ECONNABORTED") {
-            parts.push("Request timed out. Check that the API server is reachable.");
-          } else if (error.code === "ECONNREFUSED") {
-            parts.push("Connection refused. Check that the API server is running.");
-          } else {
-            parts.push(error.message);
-          }
-          return {
-            isError: true,
-            content: [{ type: "text" as const, text: parts.join("\n") }],
-          };
-        }
         return {
           isError: true,
-          content: [{ type: "text" as const, text: handleError(error) }],
+          content: [{
+            type: "text" as const,
+            text: handleError(axios.isAxiosError(error) ? outboundError("Could not call API", error) : error),
+          }],
         };
       }
     }
@@ -1193,6 +1121,7 @@ function registerTools(server: McpServer): void {
           "The full Authorization header value (e.g. 'Bearer xxx', 'Basic xxx'). " +
           "No prefix is added automatically."
         ),
+      base_url: z.string().optional().describe("API base to bind the token to (defaults to the selected API base)"),
       clear: z
         .boolean()
         .optional()
@@ -1220,10 +1149,12 @@ function registerTools(server: McpServer): void {
     },
     async (params) => {
       try {
-        const { token, clear } = params as z.infer<typeof SetAuthSchema>;
+        const { token, clear, base_url } = params as z.infer<typeof SetAuthSchema>;
+        if (state.calling) throw new Error("Wait for the current API call to finish.");
 
         if (clear) {
-          apiAuthToken = "";
+          state.auth = undefined;
+          state.approvals.clear();
           return {
             content: [
               { type: "text" as const, text: "Auth token cleared." },
@@ -1243,7 +1174,9 @@ function registerTools(server: McpServer): void {
           };
         }
 
-        apiAuthToken = token;
+        targetHeaders({ authorization: token }, state.remote);
+        state.auth = { base: baseScope(apiBase(state, base_url)), token };
+        state.approvals.clear();
         return {
           content: [
             { type: "text" as const, text: "Auth token updated successfully." },
@@ -1307,7 +1240,7 @@ function registerPrompts(server: McpServer): void {
               `Please follow these steps:`,
               `1. Use swagger_search with the keyword to find matching endpoints and schemas.`,
               `2. For each matching endpoint, use swagger_get_endpoint to get its summary and cache file path.`,
-              `3. Read the cache file to show full details (parameters, request body, responses).`,
+              `3. Request full output to see parameters, request body, and responses.`,
               `4. If related schemas are found, use swagger_get_schema to show their structure.`,
               `5. Summarize how to use the most relevant endpoint(s), including required parameters and expected responses.`,
             ].join("\n"),
@@ -1339,9 +1272,9 @@ function registerPrompts(server: McpServer): void {
               `1. Use swagger_load_spec to load the spec (if not already loaded).`,
               `2. Use swagger_search to find endpoints relevant to the task.`,
               `3. Use swagger_get_endpoint to view the most relevant endpoint's details.`,
-              `4. Read the endpoint's cache file for full parameter and response details.`,
+              `4. Request full output for parameter and response details.`,
               `5. If the endpoint references schemas, use swagger_get_schema to understand the data models.`,
-              `6. Use swagger_call_api to preview the request (confirmed=false), then confirm (confirmed=true) when ready.`,
+              `6. Use swagger_call_api to preview the request (confirmed=false), then repeat the same request with confirmed=true and the preview confirmation_id when ready.`,
               `7. Show the response and explain the result.`,
             ].join("\n"),
           },
@@ -1355,13 +1288,13 @@ function registerPrompts(server: McpServer): void {
 // Resource Definitions
 // ============================================================
 
-function registerResources(server: McpServer): void {
+function registerResources(server: McpServer, state: SessionState): void {
   server.resource(
     "api-info",
     "swagger://api/info",
     { description: "API basic information including title, version, servers, and security schemes" },
     async () => {
-      if (!cacheExists()) {
+      if (!state.meta) {
         return {
           contents: [
             {
@@ -1372,13 +1305,13 @@ function registerResources(server: McpServer): void {
           ],
         };
       }
-      const info = readCacheJSON<CacheInfo>("info.json");
+      const info = state.read<CacheInfo>("info.json");
       return {
         contents: [
           {
             uri: "swagger://api/info",
             mimeType: "application/json",
-            text: JSON.stringify(info, null, 2),
+            text: resourceJson({ ...info, servers: info.servers.map((server) => ({ ...server, url: visibleServerUrl(server.url) })) }),
           },
         ],
       };
@@ -1390,7 +1323,7 @@ function registerResources(server: McpServer): void {
     "swagger://api/endpoints",
     { description: "Index of all API endpoints with method, path, summary, and tags" },
     async () => {
-      if (!cacheExists()) {
+      if (!state.meta) {
         return {
           contents: [
             {
@@ -1401,13 +1334,13 @@ function registerResources(server: McpServer): void {
           ],
         };
       }
-      const paths = readCacheJSON<CachePathEntry[]>("paths-index.json");
+      const paths = state.read<CachePathEntry[]>("paths-index.json");
       return {
         contents: [
           {
             uri: "swagger://api/endpoints",
             mimeType: "application/json",
-            text: JSON.stringify(paths, null, 2),
+            text: resourceJson(paths),
           },
         ],
       };
@@ -1419,7 +1352,7 @@ function registerResources(server: McpServer): void {
     "swagger://api/schemas",
     { description: "Index of all schema/model definitions with name, type, and property count" },
     async () => {
-      if (!cacheExists()) {
+      if (!state.meta) {
         return {
           contents: [
             {
@@ -1430,13 +1363,13 @@ function registerResources(server: McpServer): void {
           ],
         };
       }
-      const schemas = readCacheJSON<CacheSchemaEntry[]>("schemas-index.json");
+      const schemas = state.read<CacheSchemaEntry[]>("schemas-index.json");
       return {
         contents: [
           {
             uri: "swagger://api/schemas",
             mimeType: "application/json",
-            text: JSON.stringify(schemas, null, 2),
+            text: resourceJson(schemas),
           },
         ],
       };
@@ -1449,18 +1382,15 @@ function registerResources(server: McpServer): void {
 // ============================================================
 
 async function runStdio(): Promise<void> {
-  const server = createServer();
-
-  // Auto-load spec if SWAGGER_URL is set
-  if (SWAGGER_URL) {
-    try {
-      console.error(`Loading spec from SWAGGER_URL: ${SWAGGER_URL}`);
-      const { summary } = await loadAndCache(SWAGGER_URL);
-      console.error(summary.replace(/\*\*/g, ""));
-    } catch (error) {
-      console.error(`Warning: Failed to load spec from SWAGGER_URL: ${handleError(error)}`);
-    }
+  const state = new SessionState(getCacheDir(), false);
+  if (process.env.API_AUTH_TOKEN) {
+    const target = process.env.API_AUTH_TARGET || API_BASE_URL;
+    if (!target) throw new Error("Set API_AUTH_TARGET or API_BASE_URL when using API_AUTH_TOKEN.");
+    const { authorization } = targetHeaders({ authorization: process.env.API_AUTH_TOKEN }, false);
+    state.auth = { base: baseScope(apiBase(state, target)), token: authorization };
   }
+  await loadStartupSpec(state);
+  const server = createServer(state);
 
   const transport = new StdioServerTransport();
   await server.connect(transport);
@@ -1471,177 +1401,169 @@ async function runStdio(): Promise<void> {
 // Transport: HTTP (Streamable)
 // ============================================================
 
+async function loadStartupSpec(state: SessionState): Promise<void> {
+  if (!SWAGGER_URL) return;
+  try {
+    await loadAndCache(state, SWAGGER_URL);
+    console.error("Startup Swagger/OpenAPI spec loaded.");
+  } catch (error) {
+    console.error(`Warning: Startup spec load failed: ${handleError(error)}`);
+  }
+}
+
 async function runHTTP(): Promise<void> {
+  const authenticate = createHttpAuthenticator(process.env.MCP_HTTP_CLIENTS);
   const app = express();
-  app.use(express.json({ limit: "10mb" }));
+  const runtimeRoot = fs.mkdtempSync(path.join(os.tmpdir(), "swagger-mcp-"));
+  const bootstrap = new SessionState(path.join(runtimeRoot, "bootstrap"), true);
+  await loadStartupSpec(bootstrap);
+  createServer(bootstrap); // Register discovery metadata before the first MCP session.
 
-  const sessions = new Map<string, SessionInfo>();
+  const sessions = new Map<string, SessionInfo & {
+    principal: string;
+    transport: StreamableHTTPServerTransport;
+    state: SessionState;
+  }>();
+  let pending = 0;
 
-  // Session cleanup interval
+  app.get("/health", (_req, res) => {
+    res.json({ status: "ok", server: "swagger-api-mcp-server", version: PKG_VERSION });
+  });
+
+  app.use((req, res, next) => {
+    const principal = authenticate(req.get("authorization"));
+    if (!principal) {
+      res.set("WWW-Authenticate", 'Bearer realm="swagger-api-mcp-server"');
+      res.status(401).json({ error: "A valid bearer token is required." });
+      return;
+    }
+    res.locals.principal = principal;
+    next();
+  });
+  app.use("/mcp", express.json({ limit: "1mb", inflate: false }));
+
+  function expired(session: SessionInfo): boolean {
+    return Date.now() - session.lastActivityAt.getTime() > SESSION_TIMEOUT_MS;
+  }
+
   const cleanupInterval = setInterval(() => {
-    const now = Date.now();
-    for (const [id, session] of sessions) {
-      if (now - session.lastActivityAt.getTime() > SESSION_TIMEOUT_MS) {
-        console.error(`Session ${id} timed out, cleaning up`);
-        const transport = session.transport as StreamableHTTPServerTransport;
-        transport.close();
-        sessions.delete(id);
-      }
+    for (const session of sessions.values()) {
+      if (expired(session)) void session.transport.close();
     }
   }, SESSION_CLEANUP_INTERVAL_MS);
 
-  // Auto-load spec if SWAGGER_URL is set
-  if (SWAGGER_URL) {
-    try {
-      console.error(`Loading spec from SWAGGER_URL: ${SWAGGER_URL}`);
-      const { summary } = await loadAndCache(SWAGGER_URL);
-      console.error(summary.replace(/\*\*/g, ""));
-    } catch (error) {
-      console.error(`Warning: Failed to load spec from SWAGGER_URL: ${handleError(error)}`);
-    }
-  }
-
-  // POST /mcp - JSON-RPC requests
-  app.post("/mcp", async (req, res) => {
-    const sessionId = req.headers["mcp-session-id"] as string | undefined;
-    let session = sessionId ? sessions.get(sessionId) : undefined;
-
-    if (session) {
-      // Existing session
+  const handleMcp: express.RequestHandler = async (req, res) => {
+    const principal = res.locals.principal as string;
+    const sessionId = req.get("mcp-session-id");
+    if (sessionId !== undefined) {
+      const session = sessions.get(sessionId);
+      if (!session || session.principal !== principal || expired(session)) {
+        res.status(404).json({
+          jsonrpc: "2.0", error: { code: -32001, message: "Session not found." }, id: null,
+        });
+        return;
+      }
       session.lastActivityAt = new Date();
       session.requestCount++;
-      const transport = session.transport as StreamableHTTPServerTransport;
-      await transport.handleRequest(req, res, req.body);
+      await session.transport.handleRequest(req, res, req.body);
       return;
     }
 
-    // New session
-    if (sessions.size >= MAX_SESSIONS) {
+    if (req.method !== "POST" || !isInitializeRequest(req.body)) {
+      res.status(400).json({
+        jsonrpc: "2.0", error: { code: -32000, message: "Initialize a session first." }, id: null,
+      });
+      return;
+    }
+    if (sessions.size + pending >= MAX_SESSIONS) {
       res.status(503).json({
-        jsonrpc: "2.0",
-        error: { code: -32000, message: "Max sessions reached. Try again later." },
-        id: null,
+        jsonrpc: "2.0", error: { code: -32000, message: "Max sessions reached. Try again later." }, id: null,
       });
       return;
     }
 
-    const server = createServer();
+    pending++;
+    let reservation = true;
+    const state = new SessionState(path.join(runtimeRoot, crypto.randomUUID()), true, bootstrap);
+    const server = createServer(state);
     const transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: () => crypto.randomUUID(),
-      enableJsonResponse: true,
+      enableJsonResponse: callMode !== "readwrite",
+      onsessioninitialized: (id) => {
+        sessions.set(id, {
+          principal, state, transport, server,
+          createdAt: new Date(), lastActivityAt: new Date(), requestCount: 1,
+        });
+        reservation = false;
+        pending--;
+      },
     });
-
     transport.onclose = () => {
-      const sid = transport.sessionId;
-      if (sid) sessions.delete(sid);
+      if (transport.sessionId) sessions.delete(transport.sessionId);
+      state.close();
     };
 
-    await server.connect(transport);
-    await transport.handleRequest(req, res, req.body);
-
-    const newSessionId = transport.sessionId;
-    if (newSessionId) {
-      sessions.set(newSessionId, {
-        transport,
-        server,
-        createdAt: new Date(),
-        lastActivityAt: new Date(),
-        requestCount: 1,
-      });
+    try {
+      await server.connect(transport);
+      await transport.handleRequest(req, res, req.body);
+    } finally {
+      if (reservation) {
+        pending--;
+        await transport.close();
+      }
     }
-  });
+  };
 
-  // GET /mcp - SSE stream
-  app.get("/mcp", async (req, res) => {
-    const sessionId = req.headers["mcp-session-id"] as string | undefined;
-    if (!sessionId || !sessions.has(sessionId)) {
-      res.status(400).json({ error: "Invalid or missing session ID" });
-      return;
-    }
-    const session = sessions.get(sessionId)!;
-    session.lastActivityAt = new Date();
-    const transport = session.transport as StreamableHTTPServerTransport;
-    await transport.handleRequest(req, res);
-  });
+  app.post("/mcp", handleMcp);
+  app.get("/mcp", handleMcp);
+  app.delete("/mcp", handleMcp);
 
-  // DELETE /mcp - Terminate session
-  app.delete("/mcp", async (req, res) => {
-    const sessionId = req.headers["mcp-session-id"] as string | undefined;
-    if (sessionId && sessions.has(sessionId)) {
-      const session = sessions.get(sessionId)!;
-      const transport = session.transport as StreamableHTTPServerTransport;
-      transport.close();
-      sessions.delete(sessionId);
-      res.status(200).json({ message: "Session terminated" });
-    } else {
-      res.status(404).json({ error: "Session not found" });
-    }
-  });
-
-  // GET /health - Health check
-  app.get("/health", (_req, res) => {
-    const meta = getCacheMeta();
-    res.json({
-      status: "ok",
-      server: "swagger-api-mcp-server",
-      version: PKG_VERSION,
-      activeSessions: sessions.size,
-      specLoaded: loadedSpec !== null,
-      cacheAvailable: cacheExists(),
-      specTitle: meta?.specTitle ?? (loadedSpec
-        ? (loadedSpec["info"] as Record<string, unknown>)?.["title"] ?? "N/A"
-        : null),
-    });
-  });
-
-  // GET /tools - List all tools
   app.get("/tools", (_req, res) => {
     const tools = Array.from(toolRegistry.values()).map(toolMetadataToJson);
     res.json({ tools, count: tools.length });
   });
 
-  // GET /tools/:toolName - Tool details
   app.get("/tools/:toolName", (req, res) => {
     const meta = toolRegistry.get(req.params.toolName);
     if (!meta) {
-      res.status(404).json({ error: `Tool "${req.params.toolName}" not found` });
+      res.status(404).json({ error: "Tool not found." });
       return;
     }
     res.json(toolMetadataToJson(meta));
   });
 
-  // GET /sessions - Debug session info
   if (ENABLE_SESSION_DEBUG) {
     app.get("/sessions", (_req, res) => {
-      const info = Array.from(sessions.entries()).map(([id, s]) => ({
-        id,
-        createdAt: s.createdAt,
-        lastActivityAt: s.lastActivityAt,
-        requestCount: s.requestCount,
-      }));
+      const info = Array.from(sessions.values())
+        .filter((session) => session.principal === res.locals.principal)
+        .map(({ createdAt, lastActivityAt, requestCount }) => ({ createdAt, lastActivityAt, requestCount }));
       res.json({ sessions: info, count: info.length });
     });
   }
 
+  app.use(((error, _req, res, next) => {
+    if (res.headersSent) return next(error);
+    const status = [400, 413, 415].includes(error.status) ? error.status : 500;
+    res.status(status).json({ error: "Could not process the request." });
+  }) as express.ErrorRequestHandler);
+
   const httpServer = app.listen(MCP_PORT, MCP_HOST, () => {
-    console.error(
-      `swagger-api-mcp-server running on http://${MCP_HOST}:${MCP_PORT}/mcp`
-    );
+    const address = httpServer.address();
+    const port = address && typeof address !== "string" ? address.port : MCP_PORT;
+    console.error(`swagger-api-mcp-server running on http://${MCP_HOST}:${port}/mcp`);
   });
 
-  // Graceful shutdown
-  process.on("SIGINT", () => {
-    console.error("Shutting down...");
+  async function shutdown(): Promise<void> {
     clearInterval(cleanupInterval);
-    for (const [, session] of sessions) {
-      const transport = session.transport as StreamableHTTPServerTransport;
-      transport.close();
-    }
-    httpServer.close(() => {
-      console.error("Server stopped");
-      process.exit(0);
-    });
-  });
+    const closed = new Promise<void>((resolve) => httpServer.close(() => resolve()));
+    await Promise.all(Array.from(sessions.values(), (session) => session.transport.close()));
+    httpServer.closeAllConnections();
+    await closed;
+    fs.rmSync(runtimeRoot, { recursive: true, force: true });
+  }
+
+  process.once("SIGINT", () => void shutdown());
+  process.once("SIGTERM", () => void shutdown());
 }
 
 // ============================================================
@@ -1649,6 +1571,12 @@ async function runHTTP(): Promise<void> {
 // ============================================================
 
 async function main(): Promise<void> {
+  if (!["documentation", "readonly", "readwrite"].includes(callMode)) {
+    throw new Error("MCP_CALL_MODE must be documentation, readonly, or readwrite.");
+  }
+  if (remote && [SESSION_TIMEOUT_MS, MAX_SESSIONS, SESSION_CLEANUP_INTERVAL_MS].some(
+    (value) => !Number.isSafeInteger(value) || value <= 0,
+  )) throw new Error("HTTP session limits must be positive integers.");
   if (TRANSPORT === "http") {
     await runHTTP();
   } else {
@@ -1657,6 +1585,6 @@ async function main(): Promise<void> {
 }
 
 main().catch((error) => {
-  console.error("Fatal error:", error);
+  console.error("Fatal error:", handleError(error));
   process.exit(1);
 });

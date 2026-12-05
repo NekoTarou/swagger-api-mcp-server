@@ -6,6 +6,8 @@ import type { ParameterInfo, RequestBodyInfo, ResponseInfo } from "./types.js";
 
 export interface CacheMeta {
   specUrl: string;
+  contentHash?: string;
+  refreshRequiresUrl?: boolean;
   specTitle: string;
   specVersion: string;
   specFormat: string;
